@@ -1,0 +1,10 @@
+{
+  "name": "quickvm",
+  "version-string": "0.1.0",
+  "description": "Software KVM: control a Windows PC from a Mac over QUIC (MsQuic).",
+  "dependencies": [
+    "msquic",
+    "doctest"
+  ],
+  "builtin-baseline": "917aa2532a5b0cbdd369000f884c62a74c41b683"
+}
