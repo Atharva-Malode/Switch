@@ -1,6 +1,7 @@
-// server.h - QUIC server: listens for the client, receives input events.
+// server.h - QUIC server: listens for the client, turns its messages into input.
 #pragma once
 
+#include "input/input_sink.h"
 #include "quic_common.h"
 
 #include <atomic>
@@ -11,7 +12,8 @@
 class QuicServer {
 public:
     // Opens the configuration (loads the certificate) and starts listening on `port`.
-    bool start(HQUIC registration, const CertOptions& cert, uint16_t port);
+    // Decoded input goes to `sink`, which must outlive the server.
+    bool start(HQUIC registration, const CertOptions& cert, uint16_t port, InputSink& sink);
 
     // Shuts down every connection, then the listener, then the configuration.
     void stop();
@@ -33,6 +35,10 @@ private:
 
     HQUIC configuration_ = nullptr;
     HQUIC listener_ = nullptr;
+    InputSink* sink_ = nullptr;
+
+    // One injector is shared by all connections; this serialises access to it.
+    std::mutex inputMutex_;
 
     // Live connections, so stop() can shut them down and wait for them.
     std::mutex mutex_;
@@ -41,5 +47,5 @@ private:
     std::atomic<bool> stopping_{false};
 };
 
-// `quickvm server`: runs until Ctrl+C.
+// `quickvm server`: runs until Ctrl+C. Injects input on Windows, logs it elsewhere.
 int runServer(const CertOptions& cert, uint16_t port);

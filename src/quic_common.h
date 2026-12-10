@@ -37,6 +37,9 @@ struct CertOptions {
 // certs/server.thumbprint, elsewhere certs/cert.pem + certs/key.pem.
 CertOptions defaultCertOptions();
 
+// The client's default pinned fingerprint: the contents of certs/server.pin, or "".
+std::string defaultPin();
+
 // Owns the MsQuic library handle and the one Registration this process uses.
 class QuicLibrary {
 public:

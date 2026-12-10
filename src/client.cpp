@@ -3,10 +3,15 @@
 // waits on a condition variable for the state it needs.
 #include "client.h"
 
+#include "sha256.h"
+
 #include <chrono>
 #include <iostream>
+#include <vector>
 
-bool QuicClient::connect(HQUIC registration, const std::string& host, uint16_t port) {
+bool QuicClient::connect(HQUIC registration, const std::string& host, uint16_t port,
+                         const std::string& pin) {
+    pin_ = normalizeFingerprint(pin);
     configuration_ = openClientConfiguration(registration);
     if (!configuration_) return false;
 
@@ -26,14 +31,23 @@ bool QuicClient::connect(HQUIC registration, const std::string& host, uint16_t p
         bool ready = changed_.wait_for(lock, std::chrono::seconds(5), [this] {
             return (connected_ && datagramsReady_) || connectionDone_;
         });
+        if (pinRejected_) return false;  // already explained in the certificate callback
         if (!ready || !connected_ || !datagramsReady_) {
             std::cerr << "[client] could not connect to " << host << ":" << port << "\n";
             return false;
         }
     }
     std::cout << "[client] connected to " << host << ":" << port << "\n";
+    if (pin_.empty()) {
+        std::cout << "[client] WARNING: server certificate not pinned. Its fingerprint is\n"
+                  << "         " << serverFingerprint() << "\n"
+                  << "         If that matches the server, save it to certs/server.pin\n"
+                  << "         (or pass --pin) and every later connection is checked.\n";
+    } else {
+        std::cout << "[client] server certificate matches the pinned fingerprint\n";
+    }
 
-    // Open the reliable "input" stream (bidirectional, so the server could reply).
+    // Open the reliable "input" stream (bidirectional, so the server can reply).
     if (!quicOk(MsQuic->StreamOpen(connection_, QUIC_STREAM_OPEN_FLAG_NONE, onStreamEvent, this,
                                    &inputStream_),
                 "StreamOpen(input)"))
@@ -45,7 +59,7 @@ bool QuicClient::connect(HQUIC registration, const std::string& host, uint16_t p
         inputStream_ = nullptr;
         return false;
     }
-    return true;
+    return sendReliable(proto::hello());
 }
 
 bool QuicClient::sendStream(const void* data, size_t len) {
@@ -76,6 +90,31 @@ bool QuicClient::sendDatagram(const void* data, size_t len) {
     return true;
 }
 
+bool QuicClient::sendReliable(const proto::Message& m) {
+    const std::vector<uint8_t> bytes = proto::encode(m);
+    return sendStream(bytes.data(), bytes.size());
+}
+
+bool QuicClient::sendUnreliable(const proto::Message& m) {
+    const std::vector<uint8_t> bytes = proto::encode(m);
+    return sendDatagram(bytes.data(), bytes.size());
+}
+
+bool QuicClient::alive() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return connected_ && !connectionDone_;
+}
+
+std::string QuicClient::serverFingerprint() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return fingerprint_;
+}
+
+bool QuicClient::pinRejected() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pinRejected_;
+}
+
 void QuicClient::close() {
     std::unique_lock<std::mutex> lock(mutex_);
 
@@ -103,10 +142,34 @@ void QuicClient::close() {
     }
 }
 
-QUIC_STATUS QUIC_API QuicClient::onConnectionEvent(HQUIC, void* context,
+QUIC_STATUS QUIC_API QuicClient::onConnectionEvent(HQUIC connection, void* context,
                                                    QUIC_CONNECTION_EVENT* event) {
     auto* self = (QuicClient*)context;
     switch (event->Type) {
+    case QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED: {
+        // Certificate pinning (see openClientConfiguration). With
+        // USE_PORTABLE_CERTIFICATES the certificate is a QUIC_BUFFER of DER bytes.
+        auto* der = (const QUIC_BUFFER*)event->PEER_CERTIFICATE_RECEIVED.Certificate;
+        std::string fingerprint;
+        if (der && der->Buffer) {
+            auto hash = sha256(der->Buffer, der->Length);
+            fingerprint = toHex(hash.data(), hash.size());
+        }
+        std::lock_guard<std::mutex> lock(self->mutex_);
+        self->fingerprint_ = fingerprint;
+        if (!self->pin_.empty() && fingerprint != self->pin_) {
+            self->pinRejected_ = true;
+            std::cerr << "[client] REFUSED: the server's certificate is not the pinned one.\n"
+                      << "         expected " << self->pin_ << "\n"
+                      << "         got      " << (fingerprint.empty() ? "(none)" : fingerprint)
+                      << "\n"
+                      << "         Someone may be intercepting the connection, or the\n"
+                      << "         server's certificate was regenerated.\n";
+            self->changed_.notify_all();
+            return QUIC_STATUS_BAD_CERTIFICATE;  // aborts the handshake with a TLS alert
+        }
+        break;
+    }
     case QUIC_CONNECTION_EVENT_CONNECTED: {
         std::lock_guard<std::mutex> lock(self->mutex_);
         self->connected_ = true;
@@ -120,6 +183,14 @@ QUIC_STATUS QUIC_API QuicClient::onConnectionEvent(HQUIC, void* context,
         self->changed_.notify_all();
         break;
     }
+    case QUIC_CONNECTION_EVENT_DATAGRAM_RECEIVED: {
+        const QUIC_BUFFER* buf = event->DATAGRAM_RECEIVED.Buffer;
+        proto::Message m;
+        if (proto::decodeFrame(buf->Buffer, buf->Length, m) == proto::DecodeResult::Ok &&
+            self->onMessage)
+            self->onMessage(m);
+        break;
+    }
     case QUIC_CONNECTION_EVENT_DATAGRAM_SEND_STATE_CHANGED:
         // Once the datagram's state is final (sent+acked, lost, canceled...),
         // MsQuic no longer needs our buffer.
@@ -127,9 +198,10 @@ QUIC_STATUS QUIC_API QuicClient::onConnectionEvent(HQUIC, void* context,
             delete (SendBuffer*)event->DATAGRAM_SEND_STATE_CHANGED.ClientContext;
         break;
     case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT:
-        std::cerr << "[client] connection closed by transport, status 0x" << std::hex
-                  << (unsigned long)event->SHUTDOWN_INITIATED_BY_TRANSPORT.Status << std::dec
-                  << "\n";
+        if (!self->pinRejected_)
+            std::cerr << "[client] connection closed by transport, status 0x" << std::hex
+                      << (unsigned long)event->SHUTDOWN_INITIATED_BY_TRANSPORT.Status
+                      << std::dec << "\n";
         break;
     case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER:
         std::cerr << "[client] server closed the connection\n";
@@ -144,6 +216,7 @@ QUIC_STATUS QUIC_API QuicClient::onConnectionEvent(HQUIC, void* context,
     default:
         break;
     }
+    (void)connection;
     return QUIC_STATUS_SUCCESS;
 }
 
@@ -151,6 +224,15 @@ QUIC_STATUS QUIC_API QuicClient::onStreamEvent(HQUIC stream, void* context,
                                                QUIC_STREAM_EVENT* event) {
     auto* self = (QuicClient*)context;
     switch (event->Type) {
+    case QUIC_STREAM_EVENT_RECEIVE: {
+        // Messages from the server (Leave, Pong). Decode, then deliver without a lock.
+        for (uint32_t i = 0; i < event->RECEIVE.BufferCount; ++i)
+            self->decoder_.feed(event->RECEIVE.Buffers[i].Buffer, event->RECEIVE.Buffers[i].Length);
+        proto::Message m;
+        while (self->decoder_.next(m))
+            if (self->onMessage) self->onMessage(m);
+        break;
+    }
     case QUIC_STREAM_EVENT_SEND_COMPLETE:
         // MsQuic is done with this send's buffer.
         delete (SendBuffer*)event->SEND_COMPLETE.ClientContext;
@@ -168,25 +250,4 @@ QUIC_STATUS QUIC_API QuicClient::onStreamEvent(HQUIC stream, void* context,
         break;
     }
     return QUIC_STATUS_SUCCESS;
-}
-
-int runClient(const std::string& host, uint16_t port) {
-    QuicLibrary lib;
-    if (!lib.open()) return 1;
-
-    int rc = 1;
-    {
-        QuicClient client;  // destroyed (closed) before lib.close()
-        if (client.connect(lib.registration(), host, port)) {
-            const std::string text = "hello from the client (input stream)";
-            const std::string dgram = "hello from the client (datagram)";
-            client.sendDatagram(dgram.data(), dgram.size());
-            client.sendStream(text.data(), text.size());
-            std::cout << "[client] sent one stream message and one datagram\n";
-            rc = 0;
-        }
-        client.close();
-    }
-    lib.close();
-    return rc;
 }

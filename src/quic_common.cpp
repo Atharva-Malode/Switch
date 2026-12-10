@@ -33,6 +33,13 @@ CertOptions defaultCertOptions() {
     return c;
 }
 
+std::string defaultPin() {
+    std::ifstream f("certs/server.pin");
+    std::string pin;
+    f >> pin;  // stays empty if the file doesn't exist
+    return pin;
+}
+
 bool QuicLibrary::open() {
     // MsQuicOpen2 loads the library and gives us the API function table.
     if (!quicOk(MsQuicOpen2(&MsQuic), "MsQuicOpen2")) return false;
@@ -68,8 +75,10 @@ static QUIC_SETTINGS commonSettings() {
     QUIC_SETTINGS s;
     std::memset(&s, 0, sizeof(s));
 
-    // Close the connection if nothing is heard for 10 s (the client heartbeats every 1 s).
-    s.IdleTimeoutMs = 10000;
+    // Close the connection if nothing is heard for 5 s. The client sends a QUIC
+    // keep-alive every second (see openClientConfiguration), so a live but idle link
+    // stays up, and a dead one is noticed fast: the server then releases held keys.
+    s.IdleTimeoutMs = 5000;
     s.IsSet.IdleTimeoutMs = TRUE;
 
     // Allow unreliable datagrams (RFC 9221) in both directions; motion uses them.
@@ -141,6 +150,9 @@ HQUIC openServerConfiguration(HQUIC registration, const CertOptions& cert) {
 
 HQUIC openClientConfiguration(HQUIC registration) {
     QUIC_SETTINGS settings = commonSettings();
+    // A PING frame every second keeps the connection alive while nobody touches the mouse.
+    settings.KeepAliveIntervalMs = 1000;
+    settings.IsSet.KeepAliveIntervalMs = TRUE;
     HQUIC configuration = nullptr;
     if (!quicOk(MsQuic->ConfigurationOpen(registration, &kAlpn, 1, &settings, sizeof(settings),
                                           nullptr, &configuration),
@@ -150,9 +162,18 @@ HQUIC openClientConfiguration(HQUIC registration) {
     QUIC_CREDENTIAL_CONFIG cred;
     std::memset(&cred, 0, sizeof(cred));
     cred.Type = QUIC_CREDENTIAL_TYPE_NONE;  // the client presents no certificate
-    // TEST ONLY: accept any server certificate. The connection is still encrypted,
-    // but we don't check WHO we're talking to. Phase 6 replaces this with pinning.
-    cred.Flags = QUIC_CREDENTIAL_FLAG_CLIENT | QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION;
+    // Certificate PINNING instead of normal validation. Our certificate is self-signed,
+    // so no certificate authority can vouch for it. Instead:
+    //  - NO_CERTIFICATE_VALIDATION turns off the CA check,
+    //  - INDICATE_CERTIFICATE_RECEIVED makes MsQuic hand us the server's certificate
+    //    (QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED) so we can check it ourselves,
+    //  - USE_PORTABLE_CERTIFICATES gives it to us as raw DER bytes on every platform
+    //    (instead of a Schannel or OpenSSL object).
+    // The client then compares the SHA-256 of those bytes with the pinned fingerprint
+    // and rejects any other certificate, which stops a man-in-the-middle.
+    cred.Flags = QUIC_CREDENTIAL_FLAG_CLIENT | QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION |
+                 QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED |
+                 QUIC_CREDENTIAL_FLAG_USE_PORTABLE_CERTIFICATES;
 
     if (!quicOk(MsQuic->ConfigurationLoadCredential(configuration, &cred),
                 "ConfigurationLoadCredential(client)")) {
